@@ -104,6 +104,28 @@ CLOSE_COOLDOWN = int(os.environ.get("CLOSE_COOLDOWN", "300"))
 MQTT_WATCHDOG_TIMEOUT = int(os.environ.get("MQTT_WATCHDOG_TIMEOUT", "600"))
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+# --- Optional shift-state triggers (all off by default) ---
+# Open the door when a car at Home shifts from P into R (backing out).
+OPEN_ON_REVERSE_AT_HOME = env_bool("OPEN_ON_REVERSE_AT_HOME")
+# Close the door when a car that just arrived shifts from D/R into P.
+CLOSE_ON_PARK_AFTER_ARRIVAL = env_bool("CLOSE_ON_PARK_AFTER_ARRIVAL")
+# Close the door once a departing car is this far from home (meters), instead
+# of waiting for TeslaMate's lagging geofence exit. 0 disables.
+DEPARTURE_CLOSE_DISTANCE_M = float(os.environ.get("DEPARTURE_CLOSE_DISTANCE_M", "0"))
+# Cars the optional triggers above apply to (e.g. only the car that parks in
+# the garage). Empty means all CAR_IDS.
+GARAGE_CAR_IDS = [
+    int(x) for x in os.environ.get("GARAGE_CAR_IDS", "").split(",") if x.strip()
+] or list(CAR_IDS)
+
+
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Distance in meters between two lat/lon points."""
     R = 6_371_000  # Earth radius in meters
@@ -126,6 +148,12 @@ class CarState:
     heading: str = ""
     prev_geofence: str = ""
     was_near_home: bool = False
+    # Set when the car drove into the open radius; cleared when it parks or
+    # leaves. Used by CLOSE_ON_PARK_AFTER_ARRIVAL.
+    arrived_home: bool = False
+    # Set when the car shifts out of P at Home; cleared once a departure
+    # close fires or it leaves the geofence. Used by DEPARTURE_CLOSE_DISTANCE_M.
+    departing: bool = False
 
     @property
     def is_home(self) -> bool:
@@ -212,15 +240,20 @@ class GarageDoorService:
                  device=self.garage_device.name,
                  status="open" if is_open else "closed")
 
-    async def open_door(self, reason: str):
+    async def open_door(self, reason: str, ignore_cooldowns: bool = False):
+        """Open the door if it's closed.
+
+        ignore_cooldowns: for explicit departure intent (shifting into R at
+        home), which should work even shortly after the door was closed.
+        """
         now = time.time()
         open_elapsed = now - self.last_open_time
         close_elapsed = now - self.last_close_time
-        if open_elapsed < self.open_cooldown:
+        if not ignore_cooldowns and open_elapsed < self.open_cooldown:
             log.info("open_skipped", reason="open_cooldown_active", trigger=reason,
                      cooldown_remaining_s=round(self.open_cooldown - open_elapsed))
             return
-        if close_elapsed < self.close_cooldown:
+        if not ignore_cooldowns and close_elapsed < self.close_cooldown:
             log.info("open_skipped", reason="close_cooldown_active", trigger=reason,
                      cooldown_remaining_s=round(self.close_cooldown - close_elapsed))
             return
@@ -236,7 +269,13 @@ class GarageDoorService:
         self.last_open_time = now
         log.info("door_opened", reason=reason)
 
-    async def close_door(self, reason: str):
+    async def close_door(self, reason: str, departed_car_id: int | None = None):
+        """Close the door if it's open and no car is moving at home.
+
+        departed_car_id: a car already confirmed to be beyond the departure
+        distance. It is excluded from the safety check because TeslaMate's
+        geofence still reports it at Home; every other car is still checked.
+        """
         await self.garage_device.async_update()
         if not self.garage_device.get_is_open():
             log.info("close_skipped", reason="already_closed", trigger=reason)
@@ -244,6 +283,8 @@ class GarageDoorService:
 
         # Safety check: don't close if ANY car is in drive/reverse at home
         for car in self.cars.values():
+            if car.car_id == departed_car_id:
+                continue
             if car.is_home and car.is_driving:
                 log.warning("close_refused",
                             car=car.car_id,
@@ -262,6 +303,7 @@ class GarageDoorService:
         self.last_mqtt_time[car_id] = now
 
         old_value = getattr(car, metric, None)
+        prev_shift = car.shift_state
 
         if metric == "geofence":
             car.prev_geofence = car.geofence
@@ -306,6 +348,8 @@ class GarageDoorService:
                              car=car_id,
                              distance_m=round(dist),
                              shift_state=car.shift_state)
+                    car.arrived_home = True
+                    car.departing = False
                     asyncio.run_coroutine_threadsafe(
                         self.open_door(f"Car {car_id} within {dist:.0f}m of home"),
                         self.loop,
@@ -320,12 +364,36 @@ class GarageDoorService:
                 log.debug("car_still_near_home", car=car_id,
                           distance_m=round(dist))
 
+            if not near_home:
+                car.arrived_home = False
             car.was_near_home = near_home
+
+            # Optional: close early once a departing car is far enough away
+            if (DEPARTURE_CLOSE_DISTANCE_M > 0 and car.departing
+                    and car_id in GARAGE_CAR_IDS
+                    and car.is_driving and dist > DEPARTURE_CLOSE_DISTANCE_M):
+                car.departing = False
+                log.info("car_departed_distance", car=car_id,
+                         distance_m=round(dist),
+                         threshold_m=DEPARTURE_CLOSE_DISTANCE_M)
+                asyncio.run_coroutine_threadsafe(
+                    self.close_door(
+                        f"Car {car_id} departed beyond {DEPARTURE_CLOSE_DISTANCE_M:.0f}m",
+                        departed_car_id=car_id,
+                    ),
+                    self.loop,
+                )
+
+        # --- OPTIONAL SHIFT-STATE LOGIC ---
+        if metric == "shift_state" and value != prev_shift:
+            self.handle_shift_change(car, prev_shift)
 
         # --- CLOSE LOGIC ---
         # Trigger: geofence just changed away from Home (car leaving)
         if metric == "geofence":
             if car.just_left_home:
+                car.departing = False
+                car.arrived_home = False
                 log.info("car_leaving_home", car=car_id, new_geofence=car.geofence)
                 asyncio.run_coroutine_threadsafe(
                     self.close_door(f"Car {car_id} left {HOME_GEOFENCE}"),
@@ -337,6 +405,37 @@ class GarageDoorService:
             else:
                 log.debug("geofence_update_no_action", car=car_id,
                           geofence=car.geofence, prev_geofence=car.prev_geofence)
+
+    def handle_shift_change(self, car: CarState, prev_shift: str):
+        """Opt-in triggers based on shift-state transitions at home."""
+        car_id = car.car_id
+        if car_id not in GARAGE_CAR_IDS:
+            return
+        new_shift = car.shift_state
+
+        # Leaving: P -> D/R at home arms the departure-distance close
+        if prev_shift == "P" and car.is_driving and car.is_home:
+            car.departing = True
+            car.arrived_home = False
+
+            if OPEN_ON_REVERSE_AT_HOME and new_shift == "R":
+                log.info("car_reversing_at_home", car=car_id)
+                asyncio.run_coroutine_threadsafe(
+                    self.open_door(f"Car {car_id} shifted P -> R at {HOME_GEOFENCE}",
+                                   ignore_cooldowns=True),
+                    self.loop,
+                )
+
+        # Arriving: D/R -> P after driving into the open radius
+        elif prev_shift in ("D", "R") and car.is_parked and car.arrived_home:
+            car.arrived_home = False
+            car.departing = False
+            if CLOSE_ON_PARK_AFTER_ARRIVAL:
+                log.info("car_parked_after_arrival", car=car_id)
+                asyncio.run_coroutine_threadsafe(
+                    self.close_door(f"Car {car_id} parked after arriving home"),
+                    self.loop,
+                )
 
     def log_car_states(self, event: str = "car_state"):
         """Log the current state of all tracked cars."""
@@ -427,7 +526,11 @@ class GarageDoorService:
                  open_distance_m=OPEN_DISTANCE_M,
                  open_cooldown_s=OPEN_COOLDOWN,
                  close_cooldown_s=CLOSE_COOLDOWN,
-                 heartbeat_interval_s=self.heartbeat_interval)
+                 heartbeat_interval_s=self.heartbeat_interval,
+                 open_on_reverse_at_home=OPEN_ON_REVERSE_AT_HOME,
+                 close_on_park_after_arrival=CLOSE_ON_PARK_AFTER_ARRIVAL,
+                 departure_close_distance_m=DEPARTURE_CLOSE_DISTANCE_M,
+                 garage_car_ids=GARAGE_CAR_IDS)
 
         # Start periodic heartbeat
         if self.loop:

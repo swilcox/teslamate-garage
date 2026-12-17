@@ -12,6 +12,7 @@ Automatically opens and closes a Meross smart garage door based on Tesla vehicle
 - **Open**: Subscribes to TeslaMate MQTT lat/lon updates. When a vehicle in Drive enters within 200m of home, the garage door opens via the Meross cloud API.
 - **Close**: When a vehicle's TeslaMate geofence changes away from "Home", the door closes (with a safety check that no other vehicle is in Drive/Reverse at home).
 - **Cooldowns**: After opening, a 2-minute cooldown prevents re-triggering. After closing, a 5-minute cooldown prevents the door from reopening if the car lingers nearby.
+- **Optional shift-state triggers** (off by default): open when backing out of the garage, close after pulling in and shifting to Park, and close sooner on departure based on distance instead of the lagging geofence exit. See [Optional shift-state triggers](#optional-shift-state-triggers).
 - **Connection watchdog**: A periodic heartbeat verifies the MQTT connection is alive. If it drops, the service forces a reconnect; if it stays down past `MQTT_WATCHDOG_TIMEOUT`, the process exits so the container restart policy brings it back fresh. This recovers from wedged connections (broker restarts, NAT idle-timeouts, zombie sockets) that previously required a manual container restart.
 
 ## Requirements
@@ -63,6 +64,26 @@ Supported `.env` settings:
 | `CLOSE_COOLDOWN` | `300` | Minimum seconds after a close before opening is allowed again. |
 | `HEARTBEAT_INTERVAL` | `300` | Seconds between heartbeat status logs and MQTT staleness checks. |
 | `MQTT_WATCHDOG_TIMEOUT` | `600` | Seconds the MQTT connection may stay down before the process exits for a container restart. The check runs each heartbeat, so the effective timing is rounded up to the next `HEARTBEAT_INTERVAL` tick. Set to `0` to disable the self-restart and keep only reconnect attempts. |
+| `OPEN_ON_REVERSE_AT_HOME` | `false` | Open the door when a car at the Home geofence shifts from P to R. Ignores open/close cooldowns. |
+| `CLOSE_ON_PARK_AFTER_ARRIVAL` | `false` | Close the door when a car that drove into `OPEN_DISTANCE_M` shifts from D/R to P. |
+| `DEPARTURE_CLOSE_DISTANCE_M` | `0` | When > 0, close the door once a car that left Park at Home is farther than this many meters from home, instead of waiting for the geofence exit. `0` disables. |
+| `GARAGE_CAR_IDS` | all `CAR_IDS` | Comma-separated car IDs the three optional triggers above apply to, e.g. only the car that parks in the garage. |
+
+## Optional shift-state triggers
+
+These are all **off by default** because they're aggressive and depend on your setup. For example, they don't suit a household where one car parks outside, since that car backing out of the driveway would open the door. Use `GARAGE_CAR_IDS` to limit them to the car(s) that actually park in the garage.
+
+```env
+OPEN_ON_REVERSE_AT_HOME=true
+CLOSE_ON_PARK_AFTER_ARRIVAL=true
+DEPARTURE_CLOSE_DISTANCE_M=15
+GARAGE_CAR_IDS=2
+```
+
+- **Leaving**: P → R at Home opens the door. Once the car is beyond `DEPARTURE_CLOSE_DISTANCE_M` (still in D/R), the door closes. The departing car is excluded from the "no car moving at home" safety check because TeslaMate still reports it in the Home geofence, but every other car is still checked. The normal geofence-exit close still applies as a fallback.
+- **Arriving**: entering `OPEN_DISTANCE_M` in Drive opens the door as usual. The next D/R → P shift closes it. Parking without a fresh arrival (e.g. repositioning in the driveway) does not close the door.
+
+Pick `DEPARTURE_CLOSE_DISTANCE_M` with GPS jitter in mind: if it's too small, a parked car's position can drift past it.
 
 ## Usage
 
