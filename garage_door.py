@@ -119,6 +119,13 @@ CLOSE_ON_PARK_AFTER_ARRIVAL = env_bool("CLOSE_ON_PARK_AFTER_ARRIVAL")
 # Close the door once a departing car is this far from home (meters), instead
 # of waiting for TeslaMate's lagging geofence exit. 0 disables.
 DEPARTURE_CLOSE_DISTANCE_M = float(os.environ.get("DEPARTURE_CLOSE_DISTANCE_M", "0"))
+# Seconds to wait after a car parks before closing, so you can re-adjust or
+# get out. Shifting out of Park during the wait cancels it.
+CLOSE_ON_PARK_DELAY_S = float(os.environ.get("CLOSE_ON_PARK_DELAY_S", "30"))
+# Seconds the door may still be moving after a command. The opener only
+# reports open/closed (a closing door reads "open"), so a new command waits
+# this long after the previous one before reading the door's state.
+DOOR_TRAVEL_S = float(os.environ.get("DOOR_TRAVEL_S", "20"))
 # Cars the optional triggers above apply to (e.g. only the car that parks in
 # the garage). Empty means all CAR_IDS.
 GARAGE_CAR_IDS = [
@@ -195,6 +202,12 @@ class GarageDoorService:
         self.open_cooldown = OPEN_COOLDOWN
         self.close_cooldown = CLOSE_COOLDOWN
 
+        # Door motion guard: serialize commands and wait out door travel
+        self.door_lock = asyncio.Lock()
+        self.last_command_time: float = 0
+        # Pending delayed park closes, per car (concurrent.futures.Future)
+        self.pending_park_close: dict = {}
+
         # Track if initial retained messages have been processed
         self.initialized = False
         self.init_timer: asyncio.TimerHandle | None = None
@@ -240,6 +253,13 @@ class GarageDoorService:
                  device=self.garage_device.name,
                  status="open" if is_open else "closed")
 
+    async def wait_for_door_travel(self, trigger: str):
+        """Wait until the door can't still be moving from our last command."""
+        remaining = DOOR_TRAVEL_S - (time.time() - self.last_command_time)
+        if remaining > 0:
+            log.info("door_motion_wait", trigger=trigger, wait_s=round(remaining, 1))
+            await asyncio.sleep(remaining)
+
     async def open_door(self, reason: str, ignore_cooldowns: bool = False):
         """Open the door if it's closed.
 
@@ -258,44 +278,68 @@ class GarageDoorService:
                      cooldown_remaining_s=round(self.close_cooldown - close_elapsed))
             return
 
-        log.info("open_checking_device_state", trigger=reason)
-        await self.garage_device.async_update()
-        if self.garage_device.get_is_open():
-            log.info("open_skipped", reason="already_open", trigger=reason)
-            return
+        async with self.door_lock:
+            await self.wait_for_door_travel(reason)
+            log.info("open_checking_device_state", trigger=reason)
+            await self.garage_device.async_update()
+            if self.garage_device.get_is_open():
+                log.info("open_skipped", reason="already_open", trigger=reason)
+                return
 
-        log.info("door_opening", reason=reason)
-        await self.garage_device.async_open(channel=0)
-        self.last_open_time = now
-        log.info("door_opened", reason=reason)
+            log.info("door_opening", reason=reason)
+            await self.garage_device.async_open(channel=0)
+            self.last_open_time = self.last_command_time = time.time()
+            log.info("door_opened", reason=reason)
 
-    async def close_door(self, reason: str, departed_car_id: int | None = None):
+    async def close_door(self, reason: str, departed_car_id: int | None = None,
+                         start_cooldown: bool = True):
         """Close the door if it's open and no car is moving at home.
 
         departed_car_id: a car already confirmed to be beyond the departure
         distance. It is excluded from the safety check because TeslaMate's
         geofence still reports it at Home; every other car is still checked.
-        """
-        await self.garage_device.async_update()
-        if not self.garage_device.get_is_open():
-            log.info("close_skipped", reason="already_closed", trigger=reason)
-            return
 
-        # Safety check: don't close if ANY car is in drive/reverse at home
-        for car in self.cars.values():
-            if car.car_id == departed_car_id:
-                continue
-            if car.is_home and car.is_driving:
-                log.warning("close_refused",
-                            car=car.car_id,
-                            shift_state=car.shift_state,
-                            geofence=HOME_GEOFENCE)
+        start_cooldown: whether this close blocks opens for CLOSE_COOLDOWN.
+        That cooldown is for a departing car lingering nearby; a close after
+        parking skips it so the other car can still arrive.
+        """
+        async with self.door_lock:
+            await self.wait_for_door_travel(reason)
+            await self.garage_device.async_update()
+            if not self.garage_device.get_is_open():
+                log.info("close_skipped", reason="already_closed", trigger=reason)
                 return
 
-        log.info("door_closing", reason=reason)
-        await self.garage_device.async_close(channel=0)
-        self.last_close_time = time.time()
-        log.info("door_closed", reason=reason)
+            # Safety check: don't close if ANY car is in drive/reverse at home
+            for car in self.cars.values():
+                if car.car_id == departed_car_id:
+                    continue
+                if car.is_home and car.is_driving:
+                    log.warning("close_refused",
+                                car=car.car_id,
+                                shift_state=car.shift_state,
+                                geofence=HOME_GEOFENCE)
+                    return
+
+            log.info("door_closing", reason=reason)
+            await self.garage_device.async_close(channel=0)
+            self.last_command_time = time.time()
+            if start_cooldown:
+                self.last_close_time = self.last_command_time
+            log.info("door_closed", reason=reason)
+
+    async def delayed_park_close(self, car_id: int):
+        """Close after CLOSE_ON_PARK_DELAY_S if the car is still parked."""
+        await asyncio.sleep(CLOSE_ON_PARK_DELAY_S)
+        car = self.cars[car_id]
+        self.pending_park_close.pop(car_id, None)
+        if not car.is_parked:
+            log.info("park_close_skipped", car=car_id, reason="no_longer_parked",
+                     shift_state=car.shift_state or "(empty)")
+            return
+        car.arrived_home = False
+        await self.close_door(f"Car {car_id} parked after arriving home",
+                              start_cooldown=False)
 
     def handle_update(self, car_id: int, metric: str, value: str):
         car = self.cars[car_id]
@@ -413,10 +457,21 @@ class GarageDoorService:
             return
         new_shift = car.shift_state
 
+        # Shifting out of Park while a park-close is pending means the driver
+        # is re-adjusting: cancel it, and keep arrived_home so the next P
+        # schedules a fresh close.
+        pending = self.pending_park_close.pop(car_id, None)
+        readjusting = False
+        if pending is not None and not pending.done() and not car.is_parked:
+            pending.cancel()
+            readjusting = True
+            log.info("park_close_cancelled", car=car_id, shift_state=new_shift)
+
         # Leaving: P -> D/R at home arms the departure-distance close
         if prev_shift == "P" and car.is_driving and car.is_home:
             car.departing = True
-            car.arrived_home = False
+            if not readjusting:
+                car.arrived_home = False
 
             if OPEN_ON_REVERSE_AT_HOME and new_shift == "R":
                 log.info("car_reversing_at_home", car=car_id)
@@ -428,14 +483,14 @@ class GarageDoorService:
 
         # Arriving: D/R -> P after driving into the open radius
         elif prev_shift in ("D", "R") and car.is_parked and car.arrived_home:
-            car.arrived_home = False
             car.departing = False
             if CLOSE_ON_PARK_AFTER_ARRIVAL:
-                log.info("car_parked_after_arrival", car=car_id)
-                asyncio.run_coroutine_threadsafe(
-                    self.close_door(f"Car {car_id} parked after arriving home"),
-                    self.loop,
-                )
+                log.info("car_parked_after_arrival", car=car_id,
+                         close_in_s=CLOSE_ON_PARK_DELAY_S)
+                self.pending_park_close[car_id] = asyncio.run_coroutine_threadsafe(
+                    self.delayed_park_close(car_id), self.loop)
+            else:
+                car.arrived_home = False
 
     def log_car_states(self, event: str = "car_state"):
         """Log the current state of all tracked cars."""
@@ -530,6 +585,8 @@ class GarageDoorService:
                  open_on_reverse_at_home=OPEN_ON_REVERSE_AT_HOME,
                  close_on_park_after_arrival=CLOSE_ON_PARK_AFTER_ARRIVAL,
                  departure_close_distance_m=DEPARTURE_CLOSE_DISTANCE_M,
+                 close_on_park_delay_s=CLOSE_ON_PARK_DELAY_S,
+                 door_travel_s=DOOR_TRAVEL_S,
                  garage_car_ids=GARAGE_CAR_IDS)
 
         # Start periodic heartbeat

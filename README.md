@@ -66,7 +66,9 @@ Supported `.env` settings:
 | `MQTT_WATCHDOG_TIMEOUT` | `600` | Seconds the MQTT connection may stay down before the process exits for a container restart. The check runs each heartbeat, so the effective timing is rounded up to the next `HEARTBEAT_INTERVAL` tick. Set to `0` to disable the self-restart and keep only reconnect attempts. |
 | `OPEN_ON_REVERSE_AT_HOME` | `false` | Open the door when a car at the Home geofence shifts from P to R. Ignores open/close cooldowns. |
 | `CLOSE_ON_PARK_AFTER_ARRIVAL` | `false` | Close the door when a car that drove into `OPEN_DISTANCE_M` shifts from D/R to P. |
+| `CLOSE_ON_PARK_DELAY_S` | `30` | Seconds to wait after parking before that close. Shifting out of P during the wait cancels it. |
 | `DEPARTURE_CLOSE_DISTANCE_M` | `0` | When > 0, close the door once a car that left Park at Home is farther than this many meters from home, instead of waiting for the geofence exit. `0` disables. |
+| `DOOR_TRAVEL_S` | `20` | Seconds the door may still be moving after a command. A new command waits this long after the previous one before checking the door's state, since a closing door still reads "open". |
 | `GARAGE_CAR_IDS` | all `CAR_IDS` | Comma-separated car IDs the three optional triggers above apply to, e.g. only the car that parks in the garage. |
 
 ## Optional shift-state triggers
@@ -80,8 +82,10 @@ DEPARTURE_CLOSE_DISTANCE_M=15
 GARAGE_CAR_IDS=2
 ```
 
-- **Leaving**: P → R at Home opens the door. Once the car is beyond `DEPARTURE_CLOSE_DISTANCE_M` (still in D/R), the door closes. The departing car is excluded from the "no car moving at home" safety check because TeslaMate still reports it in the Home geofence, but every other car is still checked. The normal geofence-exit close still applies as a fallback.
-- **Arriving**: entering `OPEN_DISTANCE_M` in Drive opens the door as usual. The next D/R → P shift closes it. Parking without a fresh arrival (e.g. repositioning in the driveway) does not close the door.
+- **Leaving**: P → R at Home opens the door right away (no delay, and it ignores cooldowns). Between TeslaMate reporting the shift, the Meross cloud, and the door's own travel time, expect roughly 15–20 seconds before the door is fully up, so **wait for the door before backing out**. This saves you a button press; it doesn't make the door faster. Once the car is beyond `DEPARTURE_CLOSE_DISTANCE_M` (still in D/R), the door closes. The departing car is excluded from the "no car moving at home" safety check because TeslaMate still reports it in the Home geofence, but every other car is still checked. The normal geofence-exit close still applies as a fallback.
+- **Arriving**: entering `OPEN_DISTANCE_M` in Drive opens the door as usual. The next D/R → P shift schedules a close after `CLOSE_ON_PARK_DELAY_S`. If you shift out of Park during the wait (to re-adjust), the close is cancelled and a fresh one is scheduled when you park again. The "no car moving at home" safety check runs when the close fires. This close doesn't start `CLOSE_COOLDOWN`, so your other car arriving soon after still gets the door opened. Parking without a fresh arrival (e.g. repositioning in the driveway) does not close the door.
+
+**Door in motion:** the opener only reports open or closed, and a closing door reads "open". Every command (including the default open/close triggers) waits until `DOOR_TRAVEL_S` has passed since the previous command before checking the door's state. For example, shifting into R while the door is still closing waits for it to finish closing, then opens it, instead of skipping because it read "open".
 
 Pick `DEPARTURE_CLOSE_DISTANCE_M` with GPS jitter in mind: if it's too small, a parked car's position can drift past it.
 
